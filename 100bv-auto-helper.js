@@ -1,0 +1,497 @@
+(() => {
+  'use strict';
+
+  const GLOBAL_KEY = '__100bvHelper';
+  if (window[GLOBAL_KEY] && typeof window[GLOBAL_KEY].destroy === 'function') {
+    window[GLOBAL_KEY].destroy();
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const state = {
+    running: false,
+    mode: 'idle', // 'idle' | 'auto' | 'packs' | 'chests' | 'market'
+    stopRequested: false,
+    stats: {
+      marketClaimed: 0,
+      chestsOpened: 0,
+      packsOpened: 0,
+      cardsAdvanced: 0,
+    },
+    lastStatus: '就绪',
+  };
+
+  // --- DOM Helpers (ZH + EN + fallback resilient) ---
+
+  function getNavTabs() {
+    const nav =
+      document.querySelector('nav.Tnmroa_dock') ||
+      document.querySelector('nav[aria-label="游戏导航"], nav[aria-label="Game Navigation"]');
+    if (!nav) return [];
+    return Array.from(nav.querySelectorAll('button'));
+  }
+
+  function findTab(kind) {
+    const tabs = getNavTabs();
+    if (kind === 'home') {
+      return tabs.find((b) => /^(主页|Home)\b/i.test((b.innerText || '').trim())) || tabs[0] || null;
+    }
+    if (kind === 'market') {
+      return tabs.find((b) => /^(市场|Market)/i.test((b.innerText || '').trim())) || tabs[3] || null;
+    }
+    return null;
+  }
+
+  function isTabActive(tab) {
+    return !!tab && tab.getAttribute('aria-current') === 'page';
+  }
+
+  function getMarketBadgeCount() {
+    const tab = findTab('market');
+    if (!tab) return 0;
+    const badge = tab.querySelector('small');
+    if (!badge) return 0;
+    const n = parseInt((badge.textContent || '').trim(), 10);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  async function ensureTab(kind) {
+    const tab = findTab(kind);
+    if (!tab) throw new Error(`未找到导航标签: ${kind}`);
+    if (!isTabActive(tab)) {
+      tab.click();
+      for (let i = 0; i < 20; i++) {
+        await sleep(50);
+        if (isTabActive(findTab(kind))) break;
+      }
+      await sleep(120);
+    }
+  }
+
+  function dismissLevelUpDialog() {
+    const btn =
+      document.querySelector('[role="dialog"].m_I2fG_panel button.m_I2fG_go') ||
+      document.querySelector('[role="dialog"].m_I2fG_panel button');
+    if (btn && !btn.disabled) {
+      btn.click();
+      return true;
+    }
+    return false;
+  }
+
+  function getChestButton() {
+    const hudBtn = document.querySelector('div.Tnmroa_hudTools button:nth-of-type(2)');
+    if (hudBtn) return hudBtn;
+    const buttons = Array.from(document.querySelectorAll('main button, header button'));
+    return (
+      buttons.find((b) => /^(宝箱|Chests)\s*·?\s*\d+/.test((b.innerText || '').trim())) || null
+    );
+  }
+
+  function getOwnedPackButtons() {
+    return Array.from(document.querySelectorAll('button[data-pack-key]'));
+  }
+
+  function getClosedPackButton() {
+    return (
+      document.querySelector('button.YcQuNW_packet') ||
+      document.querySelector('button[aria-label^="打开"], button[aria-label^="Open "]')
+    );
+  }
+
+  function getAdvanceButton() {
+    return (
+      document.querySelector('.Tnmroa_stageActions button.Tnmroa_advanceAction') ||
+      document.querySelector('[class*="stageActions"] button[class*="advanceAction"]')
+    );
+  }
+
+  function isRevealStageActive() {
+    return !!(
+      document.querySelector('.Tnmroa_revealStage') ||
+      document.querySelector('[class*="revealStage"]') ||
+      getAdvanceButton()
+    );
+  }
+
+  // --- Core Actions ---
+
+  function setStatus(text) {
+    state.lastStatus = text;
+    renderUI();
+  }
+
+  async function claimMarketOnce() {
+    setStatus('切换到市场，检查可领取卡包...');
+    await ensureTab('market');
+    await sleep(250);
+
+    let claimedThisPass = 0;
+
+    // 1. 6 shelf offers
+    const offerButtons = Array.from(
+      document.querySelectorAll(
+        'article[data-shelf][data-taken="false"] button:not(:disabled)'
+      )
+    );
+    for (const btn of offerButtons) {
+      if (state.stopRequested) break;
+      if (!btn.disabled) {
+        btn.click();
+        claimedThisPass++;
+        state.stats.marketClaimed++;
+        setStatus(`已领取货架卡包 (${claimedThisPass})...`);
+        await sleep(120);
+      }
+    }
+
+    // 2. Bottom special buttons (5 basic packs + Lv10x Gold Real VTuber pack)
+    const specialButtons = Array.from(
+      document.querySelectorAll('section > div.grid.gap-2 > button')
+    );
+    for (const btn of specialButtons) {
+      if (state.stopRequested) break;
+      // Multiple Lv10 gold real packs might be claimable sequentially if player leveled up 20+ levels
+      let guard = 0;
+      while (!state.stopRequested && !btn.disabled && guard < 20) {
+        btn.click();
+        claimedThisPass++;
+        state.stats.marketClaimed++;
+        guard++;
+        setStatus(`已领取特殊卡包 (${claimedThisPass})...`);
+        await sleep(150);
+      }
+    }
+
+    setStatus(claimedThisPass > 0 ? `市场领取完成，本次 +${claimedThisPass} 次` : '市场暂无可领卡包');
+    return claimedThisPass;
+  }
+
+  async function openAllChests() {
+    await ensureTab('home');
+    dismissLevelUpDialog();
+    await sleep(150);
+
+    let opened = 0;
+    let idleChecks = 0;
+
+    while (!state.stopRequested && idleChecks < 3) {
+      dismissLevelUpDialog();
+      const btn = getChestButton();
+      if (btn && !btn.disabled) {
+        btn.click();
+        opened++;
+        state.stats.chestsOpened++;
+        idleChecks = 0;
+        setStatus(`正在开启宝箱... (本次已开 ${opened})`);
+        await sleep(80);
+      } else {
+        idleChecks++;
+        await sleep(120);
+      }
+    }
+
+    setStatus(opened > 0 ? `宝箱已全部开启 (本次 ${opened} 个)` : '当前没有可开启的宝箱');
+    return opened;
+  }
+
+  async function finishCurrentReveal() {
+    let stallCount = 0;
+    while (!state.stopRequested && stallCount < 200) {
+      if (dismissLevelUpDialog()) {
+        await sleep(120);
+        continue;
+      }
+
+      const advBtn = getAdvanceButton();
+      if (advBtn) {
+        if (!advBtn.disabled) {
+          advBtn.click();
+          state.stats.cardsAdvanced++;
+          stallCount = 0;
+          await sleep(60);
+        } else {
+          stallCount++;
+          await sleep(80);
+        }
+        continue;
+      }
+
+      if (!isRevealStageActive()) {
+        return true;
+      }
+      stallCount++;
+      await sleep(80);
+    }
+    return false;
+  }
+
+  async function openAllPacks({ includeChests = true } = {}) {
+    await ensureTab('home');
+    let openedThisRun = 0;
+
+    while (!state.stopRequested) {
+      if (document.hidden) {
+        setStatus('标签页在后台，等待切回前台以继续开包...');
+        await sleep(500);
+        continue;
+      }
+
+      if (dismissLevelUpDialog()) {
+        await sleep(150);
+        continue;
+      }
+
+      // If a pack is already mid-reveal, finish it first
+      if (isRevealStageActive()) {
+        setStatus('正在翻开当前卡包中的卡牌...');
+        await finishCurrentReveal();
+        await sleep(100);
+        continue;
+      }
+
+      // Optionally open any newly earned chests first so their packs get opened too
+      if (includeChests) {
+        const chestBtn = getChestButton();
+        if (chestBtn && !chestBtn.disabled) {
+          await openAllChests();
+          continue;
+        }
+      }
+
+      // Check closed pack button directly
+      let packetBtn = getClosedPackButton();
+
+      // If none on stage, try selecting an owned pack from the tray
+      if (!packetBtn) {
+        const trayPacks = getOwnedPackButtons().filter((b) => !b.disabled);
+        if (trayPacks.length === 0) {
+          // Wait briefly once for any pending EXP/level-up chest animation
+          if (includeChests) {
+            await sleep(300);
+            dismissLevelUpDialog();
+            const chestBtn = getChestButton();
+            if (chestBtn && !chestBtn.disabled) {
+              await openAllChests();
+              continue;
+            }
+          }
+          break;
+        }
+        trayPacks[0].click();
+        await sleep(150);
+        packetBtn = getClosedPackButton();
+      }
+
+      if (!packetBtn) {
+        break;
+      }
+
+      // Clicking via JS sends detail === 0, which directly calls prepare() + open()
+      const label = packetBtn.getAttribute('aria-label') || '卡包';
+      setStatus(`正在打开: ${label}...`);
+      packetBtn.click();
+      openedThisRun++;
+      state.stats.packsOpened++;
+
+      // Wait for tear animation and reveal stage to mount, then advance all cards
+      await sleep(120);
+      await finishCurrentReveal();
+      await sleep(80);
+    }
+
+    setStatus(openedThisRun > 0 ? `所有卡包已开完 (本次 ${openedThisRun} 包)` : '当前没有可开启的卡包');
+    return openedThisRun;
+  }
+
+  async function runExclusive(mode, fn) {
+    if (state.running) {
+      setStatus('已有任务正在运行，请先点击停止');
+      return;
+    }
+    state.running = true;
+    state.mode = mode;
+    state.stopRequested = false;
+    renderUI();
+    try {
+      await fn();
+    } catch (err) {
+      console.error('[100BV Helper]', err);
+      setStatus(`出错: ${err?.message || err}`);
+    } finally {
+      state.running = false;
+      state.mode = 'idle';
+      state.stopRequested = false;
+      renderUI();
+    }
+  }
+
+  async function autoLoop() {
+    let lastMarketCheckAt = 0;
+
+    while (!state.stopRequested) {
+      if (document.hidden) {
+        setStatus('挂机中（标签页在后台，请保持可见以确保开包计时运行）');
+        await sleep(1000);
+        continue;
+      }
+
+      const now = Date.now();
+      const badge = getMarketBadgeCount();
+      // Check market if badge > 0 or every 20 seconds (catches 5-min / 15-min refreshes reliably)
+      if (badge > 0 || now - lastMarketCheckAt >= 20000) {
+        await claimMarketOnce();
+        lastMarketCheckAt = Date.now();
+        if (state.stopRequested) break;
+      }
+
+      // Open all chests and all packs on Home
+      await ensureTab('home');
+      await openAllChests();
+      if (state.stopRequested) break;
+
+      await openAllPacks({ includeChests: true });
+      if (state.stopRequested) break;
+
+      // Wait before next check (or wake up early if market badge appears)
+      for (let i = 0; i < 10 && !state.stopRequested; i++) {
+        if (getMarketBadgeCount() > 0) break;
+        const chestBtn = getChestButton();
+        if (chestBtn && !chestBtn.disabled) break;
+        setStatus(`全自动挂机等待下一次刷新... (${10 - i}s)`);
+        await sleep(1000);
+      }
+    }
+
+    setStatus('全自动挂机已停止');
+  }
+
+  // --- Floating UI ---
+
+  const PANEL_ID = 'laplace-100bv-helper-panel';
+
+  function createUI() {
+    const existing = document.getElementById(PANEL_ID);
+    if (existing) existing.remove();
+
+    const panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    Object.assign(panel.style, {
+      position: 'fixed',
+      right: '16px',
+      bottom: '76px',
+      zIndex: '99999',
+      width: '264px',
+      padding: '12px',
+      borderRadius: '12px',
+      background: 'rgba(20, 22, 28, 0.92)',
+      color: '#f3f4f6',
+      border: '1px solid rgba(255, 255, 255, 0.14)',
+      boxShadow: '0 10px 28px rgba(0, 0, 0, 0.35)',
+      backdropFilter: 'blur(8px)',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      fontSize: '12px',
+      lineHeight: '1.45',
+    });
+
+    panel.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <strong style="font-size:13px;color:#fff;">100B VTubers 助手</strong>
+        <button data-act="destroy" title="关闭面板" style="background:none;border:none;color:#9ca3af;cursor:pointer;font-size:14px;padding:0 4px;">✕</button>
+      </div>
+      <div data-el="status" style="margin-bottom:8px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,0.07);color:#e5e7eb;word-break:break-word;">就绪</div>
+      <div data-el="stats" style="display:flex;justify-content:space-between;margin-bottom:10px;color:#9ca3af;font-size:11px;"></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+        <button data-act="auto" style="grid-column:1 / -1;padding:7px 8px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">▶ 开启全自动挂机</button>
+        <button data-act="packs" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">一键全开卡包</button>
+        <button data-act="chests" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">一键全开宝箱</button>
+        <button data-act="market" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">立即领市场包</button>
+        <button data-act="stop" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.18);color:#fecaca;cursor:pointer;">■ 停止</button>
+      </div>
+      <div style="margin-top:8px;color:#9ca3af;font-size:10px;">
+        提示：在系统或 DevTools 开启「减少动态效果 (prefers-reduced-motion)」可大幅加速开包。
+      </div>
+    `;
+
+    panel.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const act = btn.getAttribute('data-act');
+      if (act === 'auto') {
+        if (state.running && state.mode === 'auto') {
+          api.stop();
+        } else {
+          api.start();
+        }
+      } else if (act === 'packs') {
+        api.openAllPacks();
+      } else if (act === 'chests') {
+        api.openChests();
+      } else if (act === 'market') {
+        api.claimMarket();
+      } else if (act === 'stop') {
+        api.stop();
+      } else if (act === 'destroy') {
+        api.destroy();
+      }
+    });
+
+    document.body.appendChild(panel);
+    return panel;
+  }
+
+  function renderUI() {
+    const panel = document.getElementById(PANEL_ID);
+    if (!panel) return;
+    const statusEl = panel.querySelector('[data-el="status"]');
+    const statsEl = panel.querySelector('[data-el="stats"]');
+    const autoBtn = panel.querySelector('button[data-act="auto"]');
+
+    if (statusEl) statusEl.textContent = state.lastStatus;
+    if (statsEl) {
+      statsEl.textContent = `领包 ${state.stats.marketClaimed} · 宝箱 ${state.stats.chestsOpened} · 开包 ${state.stats.packsOpened}`;
+    }
+    if (autoBtn) {
+      if (state.running && state.mode === 'auto') {
+        autoBtn.textContent = '⏸ 停止全自动挂机';
+        autoBtn.style.background = '#dc2626';
+      } else {
+        autoBtn.textContent = '▶ 开启全自动挂机';
+        autoBtn.style.background = '#2563eb';
+      }
+    }
+  }
+
+  const api = {
+    start() {
+      return runExclusive('auto', autoLoop);
+    },
+    stop() {
+      if (state.running) {
+        state.stopRequested = true;
+        setStatus('正在停止...');
+      }
+    },
+    claimMarket() {
+      return runExclusive('market', claimMarketOnce);
+    },
+    openChests() {
+      return runExclusive('chests', openAllChests);
+    },
+    openAllPacks() {
+      return runExclusive('packs', () => openAllPacks({ includeChests: true }));
+    },
+    destroy() {
+      state.stopRequested = true;
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) panel.remove();
+      delete window[GLOBAL_KEY];
+    },
+    state,
+  };
+
+  window[GLOBAL_KEY] = api;
+  createUI();
+  renderUI();
+  console.log('[100BV Helper] 已加载！可通过右下角悬浮面板或 window.__100bvHelper 操作。');
+})();

@@ -21,11 +21,11 @@
     lastStatus: '就绪',
   };
 
-  // --- DOM Helpers (ZH + EN + fallback resilient) ---
+  // --- DOM Helpers (adapted to Tailwind + data-* UI, ZH & EN compatible) ---
 
   function getNavTabs() {
     const nav =
-      document.querySelector('nav.Tnmroa_dock') ||
+      document.querySelector('nav[data-vt-dock]') ||
       document.querySelector('nav[aria-label="游戏导航"], nav[aria-label="Game Navigation"]');
     if (!nav) return [];
     return Array.from(nav.querySelectorAll('button'));
@@ -69,23 +69,49 @@
   }
 
   function dismissLevelUpDialog() {
-    const btn =
-      document.querySelector('[role="dialog"].m_I2fG_panel button.m_I2fG_go') ||
-      document.querySelector('[role="dialog"].m_I2fG_panel button');
-    if (btn && !btn.disabled) {
-      btn.click();
-      return true;
+    // New level-up dialog is a Radix/Shadcn [role="dialog"] containing a 9-tier odds <table>
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+    for (const dlg of dialogs) {
+      if (dlg.querySelector('table')) {
+        const btn = dlg.querySelector('button:not(:disabled)');
+        if (btn) {
+          btn.click();
+          return true;
+        }
+      }
     }
     return false;
   }
 
   function getChestButton() {
-    const hudBtn = document.querySelector('div.Tnmroa_hudTools button:nth-of-type(2)');
-    if (hudBtn) return hudBtn;
+    const btn = document.querySelector('button.group\\/chest');
+    if (btn) return btn;
     const buttons = Array.from(document.querySelectorAll('main button, header button'));
     return (
       buttons.find((b) => /^(宝箱|Chests)\s*·?\s*\d+/.test((b.innerText || '').trim())) || null
     );
+  }
+
+  function isChestBusy(btn) {
+    if (!btn) return false;
+    return btn.getAttribute('data-busy') === 'true' || btn.getAttribute('aria-busy') === 'true';
+  }
+
+  function isChestReady(btn) {
+    if (!btn) return false;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isChestBusy(btn)) {
+      return false;
+    }
+    const readyAttr = btn.getAttribute('data-ready');
+    if (readyAttr !== null) return readyAttr === 'true';
+    const match = (btn.innerText || '').match(/\d+/);
+    return match ? parseInt(match[0], 10) > 0 : false;
+  }
+
+  function getChestCount(btn) {
+    if (!btn) return 0;
+    const match = (btn.innerText || '').match(/\d+/);
+    return match ? parseInt(match[0], 10) : 0;
   }
 
   function getOwnedPackButtons() {
@@ -94,24 +120,36 @@
 
   function getClosedPackButton() {
     return (
-      document.querySelector('button.YcQuNW_packet') ||
+      document.querySelector('button.group\\/pouch') ||
       document.querySelector('button[aria-label^="打开"], button[aria-label^="Open "]')
     );
   }
 
-  function getAdvanceButton() {
+  function getRevealPhaseContainer() {
     return (
-      document.querySelector('.Tnmroa_stageActions button.Tnmroa_advanceAction') ||
-      document.querySelector('[class*="stageActions"] button[class*="advanceAction"]')
+      document.querySelector('div[data-vt-shake] div[data-phase]') ||
+      document.querySelector('div[data-tier][data-phase]')
     );
   }
 
+  function getAdvanceButton() {
+    const phaseEl = getRevealPhaseContainer();
+    if (!phaseEl) return null;
+    // Action bar is the last child div of div[data-phase], with Advance as its last button
+    const actionBar = phaseEl.querySelector(':scope > div:last-child');
+    if (!actionBar) return null;
+    return actionBar.querySelector('button:last-child');
+  }
+
   function isRevealStageActive() {
-    return !!(
-      document.querySelector('.Tnmroa_revealStage') ||
-      document.querySelector('[class*="revealStage"]') ||
-      getAdvanceButton()
-    );
+    return !!getRevealPhaseContainer();
+  }
+
+  function isPackTearing() {
+    const stage = document.querySelector('div.group\\/pack-stage[data-opening="true"]');
+    if (stage) return true;
+    const pouch = getClosedPackButton();
+    return !!(pouch && pouch.getAttribute('aria-busy') === 'true');
   }
 
   // --- Core Actions ---
@@ -147,9 +185,12 @@
 
     // 2. Bottom special buttons (5 basic packs + Lv10x Gold Real VTuber pack)
     const specialButtons = Array.from(
-      document.querySelectorAll('section > div.grid.gap-2 > button')
+      document.querySelectorAll('main section div.grid.gap-2 > button, section > div.grid.gap-2 > button')
     );
+    const seen = new Set();
     for (const btn of specialButtons) {
+      if (seen.has(btn)) continue;
+      seen.add(btn);
       if (state.stopRequested) break;
       // Multiple Lv10 gold real packs might be claimable sequentially if player leveled up 20+ levels
       let guard = 0;
@@ -167,61 +208,87 @@
     return claimedThisPass;
   }
 
+  async function waitChestAnimationDone() {
+    let ticks = 0;
+    while (!state.stopRequested && ticks < 200) {
+      const btn = getChestButton();
+      if (!isChestBusy(btn)) return;
+      ticks++;
+      await sleep(100);
+    }
+  }
+
   async function openAllChests() {
     await ensureTab('home');
     dismissLevelUpDialog();
     await sleep(150);
 
-    let opened = 0;
+    let totalOpened = 0;
     let idleChecks = 0;
 
+    // New chest button opens ALL available chests in a single click and runs a busy animation queue
     while (!state.stopRequested && idleChecks < 3) {
       dismissLevelUpDialog();
       const btn = getChestButton();
-      if (btn && !btn.disabled) {
-        btn.click();
-        opened++;
-        state.stats.chestsOpened++;
+      if (isChestBusy(btn)) {
+        setStatus('等待宝箱飞入动画完成...');
+        await waitChestAnimationDone();
         idleChecks = 0;
-        setStatus(`正在开启宝箱... (本次已开 ${opened})`);
-        await sleep(80);
+        await sleep(120);
+        continue;
+      }
+
+      if (isChestReady(btn)) {
+        const count = Math.max(1, getChestCount(btn));
+        btn.click();
+        totalOpened += count;
+        state.stats.chestsOpened += count;
+        idleChecks = 0;
+        setStatus(`正在一键开启 ${count} 个宝箱...`);
+        await sleep(120);
+        await waitChestAnimationDone();
+        await sleep(120);
       } else {
         idleChecks++;
         await sleep(120);
       }
     }
 
-    setStatus(opened > 0 ? `宝箱已全部开启 (本次 ${opened} 个)` : '当前没有可开启的宝箱');
-    return opened;
+    dismissLevelUpDialog();
+    setStatus(totalOpened > 0 ? `宝箱已全部开启 (本次 ${totalOpened} 个)` : '当前没有可开启的宝箱');
+    return totalOpened;
   }
 
   async function finishCurrentReveal() {
     let stallCount = 0;
-    while (!state.stopRequested && stallCount < 200) {
+    while (!state.stopRequested && stallCount < 250) {
       if (dismissLevelUpDialog()) {
         await sleep(120);
         continue;
       }
 
-      const advBtn = getAdvanceButton();
-      if (advBtn) {
-        if (!advBtn.disabled) {
-          advBtn.click();
-          state.stats.cardsAdvanced++;
-          stallCount = 0;
-          await sleep(60);
-        } else {
-          stallCount++;
-          await sleep(80);
-        }
+      if (isPackTearing()) {
+        stallCount = 0;
+        await sleep(60);
         continue;
       }
 
-      if (!isRevealStageActive()) {
+      const phaseEl = getRevealPhaseContainer();
+      if (!phaseEl) {
         return true;
       }
-      stallCount++;
-      await sleep(80);
+
+      const phase = phaseEl.getAttribute('data-phase');
+      const advBtn = getAdvanceButton();
+      if (phase === 'landed' && advBtn && !advBtn.disabled) {
+        advBtn.click();
+        state.stats.cardsAdvanced++;
+        stallCount = 0;
+        await sleep(60);
+      } else {
+        stallCount++;
+        await sleep(80);
+      }
     }
     return false;
   }
@@ -242,8 +309,8 @@
         continue;
       }
 
-      // If a pack is already mid-reveal, finish it first
-      if (isRevealStageActive()) {
+      // If a pack is already tearing or mid-reveal, finish it first
+      if (isPackTearing() || isRevealStageActive()) {
         setStatus('正在翻开当前卡包中的卡牌...');
         await finishCurrentReveal();
         await sleep(100);
@@ -253,7 +320,7 @@
       // Optionally open any newly earned chests first so their packs get opened too
       if (includeChests) {
         const chestBtn = getChestButton();
-        if (chestBtn && !chestBtn.disabled) {
+        if (isChestBusy(chestBtn) || isChestReady(chestBtn)) {
           await openAllChests();
           continue;
         }
@@ -268,10 +335,10 @@
         if (trayPacks.length === 0) {
           // Wait briefly once for any pending EXP/level-up chest animation
           if (includeChests) {
-            await sleep(300);
+            await sleep(350);
             dismissLevelUpDialog();
             const chestBtn = getChestButton();
-            if (chestBtn && !chestBtn.disabled) {
+            if (isChestBusy(chestBtn) || isChestReady(chestBtn)) {
               await openAllChests();
               continue;
             }
@@ -283,8 +350,9 @@
         packetBtn = getClosedPackButton();
       }
 
-      if (!packetBtn) {
-        break;
+      if (!packetBtn || packetBtn.disabled || packetBtn.getAttribute('aria-busy') === 'true') {
+        await sleep(100);
+        continue;
       }
 
       // Clicking via JS sends detail === 0, which directly calls prepare() + open()
@@ -300,6 +368,7 @@
       await sleep(80);
     }
 
+    dismissLevelUpDialog();
     setStatus(openedThisRun > 0 ? `所有卡包已开完 (本次 ${openedThisRun} 包)` : '当前没有可开启的卡包');
     return openedThisRun;
   }
@@ -353,11 +422,12 @@
       await openAllPacks({ includeChests: true });
       if (state.stopRequested) break;
 
-      // Wait before next check (or wake up early if market badge appears)
+      // Wait before next check (or wake up early if market badge or chest appears)
       for (let i = 0; i < 10 && !state.stopRequested; i++) {
+        dismissLevelUpDialog();
         if (getMarketBadgeCount() > 0) break;
         const chestBtn = getChestButton();
-        if (chestBtn && !chestBtn.disabled) break;
+        if (isChestReady(chestBtn)) break;
         setStatus(`全自动挂机等待下一次刷新... (${10 - i}s)`);
         await sleep(1000);
       }
@@ -409,7 +479,7 @@
         <button data-act="stop" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.18);color:#fecaca;cursor:pointer;">■ 停止</button>
       </div>
       <div style="margin-top:8px;color:#9ca3af;font-size:10px;">
-        提示：在系统或 DevTools 开启「减少动态效果 (prefers-reduced-motion)」可大幅加速开包。
+        提示：在系统或 DevTools 开启「减少动态效果 (prefers-reduced-motion)」可大幅加速开包与宝箱动画。
       </div>
     `;
 
@@ -493,5 +563,5 @@
   window[GLOBAL_KEY] = api;
   createUI();
   renderUI();
-  console.log('[100BV Helper] 已加载！可通过右下角悬浮面板或 window.__100bvHelper 操作。');
+  console.log('[100BV Helper] 已加载（适配新版 Tailwind/data-* UI）！可通过右下角悬浮面板或 window.__100bvHelper 操作。');
 })();

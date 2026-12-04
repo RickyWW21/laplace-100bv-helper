@@ -36,7 +36,7 @@ __100bvHelper.destroy();      // 停止并移除悬浮面板
 
 ## 真实主播礼物码数据表
 
-仓库附带 [vtuber_gift_codes.xlsx](./vtuber_gift_codes.xlsx)，整理自最新卡池数据源（共 **9,654** 条：9,653 位名册真实主播 + 1 张隐藏 `SEC` 卡 `ハイルラプラス`，已适配新版 9 档稀有度 `N / UC / R / SR / SSR / UR / SP / SSP / SEC`，`SEC` 置顶，其余按粉丝数降序排列），包含字段：
+仓库附带 [vtuber_gift_codes.xlsx](./vtuber_gift_codes.xlsx)，整理自最新卡池数据源（共 **9,653** 条真实主播，含隐藏 `SEC` 卡 `ハイルラプラス` / UID `3493260125276695`，已适配新版 9 档稀有度 `N / UC / R / SR / SSR / UR / SP / SSP / SEC`，`SEC` 置顶，其余按粉丝数降序排列），包含字段：
 `UID`、`名称`、`礼物码`、`稀有度`、`评分`、`粉丝数`、`舰长数`、`视频数`、`社团/机构`、`直播间号`。
 
 ## License

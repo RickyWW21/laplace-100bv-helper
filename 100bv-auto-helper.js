@@ -8,6 +8,107 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // --- Gift Code Generator & Decoder (V1 format) ---
+
+  function xorStream(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) {
+      out[i] = str.charCodeAt(i) ^ ((153 + 29 * i) & 0xff);
+    }
+    return out;
+  }
+
+  function fnv1aBase36(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function bytesToBase64Url(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+  }
+
+  function base64UrlToBytes(b64url) {
+    const padded = b64url.replaceAll('-', '+').replaceAll('_', '/') + '==='.slice((b64url.length + 3) % 4);
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function generateGiftCode(uid) {
+    const raw = String(uid ?? '').trim();
+    if (!/^\d+$/.test(raw)) {
+      throw new Error('UID 必须为纯数字');
+    }
+    const big = BigInt(raw);
+    if (big <= 0n) {
+      throw new Error('UID 必须大于 0');
+    }
+    const payload = `b.${big.toString(36)}`;
+    const encoded = bytesToBase64Url(xorStream(payload));
+    const checksum = fnv1aBase36(payload);
+    return `V1.${encoded}.${checksum}`;
+  }
+
+  function decodeGiftCode(giftCode) {
+    const raw = String(giftCode ?? '').trim();
+    const match = raw.match(/^V1\.([\w-]{2,70})\.([a-z0-9]{1,7})$/);
+    if (!match) {
+      return { valid: false, error: '格式不符合 V1 礼物码规范' };
+    }
+    const [, encoded, checksum] = match;
+    try {
+      const bytes = base64UrlToBytes(encoded);
+      let payload = '';
+      for (let i = 0; i < bytes.length; i++) {
+        payload += String.fromCharCode(bytes[i] ^ ((153 + 29 * i) & 0xff));
+      }
+      if (fnv1aBase36(payload) !== checksum) {
+        return { valid: false, error: '校验和不匹配', payload };
+      }
+      const parts = payload.split('.');
+      if (parts[0] === 'b' && parts.length === 2) {
+        let uid = 0n;
+        for (const ch of parts[1]) {
+          const digit = parseInt(ch, 36);
+          if (Number.isNaN(digit)) return { valid: false, error: '无效的 36 进制 UID', payload };
+          uid = uid * 36n + BigInt(digit);
+        }
+        return { valid: true, kind: 'real', uid: uid.toString(), payload, checksum };
+      }
+      if (parts[0] === 'f' && parts.length === 5) {
+        return { valid: true, kind: 'fake', parts: parts.slice(1), payload, checksum };
+      }
+      return { valid: false, error: '未知的载荷类型', payload };
+    } catch (err) {
+      return { valid: false, error: err?.message || String(err) };
+    }
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+
   const state = {
     running: false,
     mode: 'idle', // 'idle' | 'auto' | 'packs' | 'chests' | 'market'
@@ -478,10 +579,47 @@
         <button data-act="market" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">立即领市场包</button>
         <button data-act="stop" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.18);color:#fecaca;cursor:pointer;">■ 停止</button>
       </div>
+      <div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);">
+        <div style="font-size:11px;color:#d1d5db;margin-bottom:5px;font-weight:600;">礼物码生成器（真实主播 UID）</div>
+        <div style="display:flex;gap:5px;">
+          <input data-el="uid-input" type="text" inputmode="numeric" placeholder="输入 B 站 UID" style="flex:1;min-width:0;padding:5px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:rgba(0,0,0,0.35);color:#fff;font-size:11px;outline:none;" />
+          <button data-act="gen-code" style="padding:5px 9px;border-radius:6px;border:1px solid rgba(59,130,246,0.5);background:rgba(59,130,246,0.22);color:#bfdbfe;cursor:pointer;white-space:nowrap;">生成</button>
+        </div>
+        <div data-el="code-row" style="display:none;margin-top:6px;align-items:center;gap:5px;">
+          <input data-el="code-output" type="text" readonly style="flex:1;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.06);color:#93c5fd;font-family:ui-monospace,monospace;font-size:11px;outline:none;" />
+          <button data-act="copy-code" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.1);color:#fff;cursor:pointer;white-space:nowrap;">复制</button>
+        </div>
+      </div>
       <div style="margin-top:8px;color:#9ca3af;font-size:10px;">
         提示：在系统或 DevTools 开启「减少动态效果 (prefers-reduced-motion)」可大幅加速开包与宝箱动画。
       </div>
     `;
+
+    const uidInput = panel.querySelector('[data-el="uid-input"]');
+    const codeRow = panel.querySelector('[data-el="code-row"]');
+    const codeOutput = panel.querySelector('[data-el="code-output"]');
+
+    const triggerGenerate = () => {
+      try {
+        const code = generateGiftCode(uidInput.value);
+        codeOutput.value = code;
+        codeRow.style.display = 'flex';
+        setStatus(`已生成礼物码: ${code}`);
+      } catch (err) {
+        setStatus(`生成失败: ${err?.message || err}`);
+      }
+    };
+
+    if (uidInput) {
+      uidInput.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          triggerGenerate();
+        }
+      });
+      uidInput.addEventListener('keyup', (e) => e.stopPropagation());
+    }
 
     panel.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-act]');
@@ -501,6 +639,14 @@
         api.claimMarket();
       } else if (act === 'stop') {
         api.stop();
+      } else if (act === 'gen-code') {
+        triggerGenerate();
+      } else if (act === 'copy-code') {
+        if (codeOutput && codeOutput.value) {
+          copyText(codeOutput.value)
+            .then(() => setStatus('已复制礼物码到剪贴板'))
+            .catch(() => setStatus('复制失败，请手动选中复制'));
+        }
       } else if (act === 'destroy') {
         api.destroy();
       }
@@ -551,6 +697,8 @@
     openAllPacks() {
       return runExclusive('packs', () => openAllPacks({ includeChests: true }));
     },
+    generateGiftCode,
+    decodeGiftCode,
     destroy() {
       state.stopRequested = true;
       const panel = document.getElementById(PANEL_ID);

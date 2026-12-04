@@ -226,24 +226,26 @@
     );
   }
 
-  function getRevealPhaseContainer() {
+  function getRevealStageContainer() {
+    // Note: data-phase is omitted by React when phase === null (e.g., after pause/tab-switch/reload),
+    // so always detect the reveal stage via div[data-tier] inside div[data-vt-shake].
     return (
-      document.querySelector('div[data-vt-shake] div[data-phase]') ||
-      document.querySelector('div[data-tier][data-phase]')
+      document.querySelector('div[data-vt-shake] > div[data-tier]') ||
+      document.querySelector('div[data-vt-shake] div[data-tier]')
     );
   }
 
   function getAdvanceButton() {
-    const phaseEl = getRevealPhaseContainer();
-    if (!phaseEl) return null;
-    // Action bar is the last child div of div[data-phase], with Advance as its last button
-    const actionBar = phaseEl.querySelector(':scope > div:last-child');
+    const stageEl = getRevealStageContainer();
+    if (!stageEl) return null;
+    // Action bar is the last child div of div[data-tier], with Advance as its last button
+    const actionBar = stageEl.querySelector(':scope > div:last-child');
     if (!actionBar) return null;
     return actionBar.querySelector('button:last-child');
   }
 
   function isRevealStageActive() {
-    return !!getRevealPhaseContainer();
+    return !!getRevealStageContainer();
   }
 
   function isPackTearing() {
@@ -362,6 +364,7 @@
 
   async function finishCurrentReveal() {
     let stallCount = 0;
+    let advanced = 0;
     while (!state.stopRequested && stallCount < 250) {
       if (dismissLevelUpDialog()) {
         await sleep(120);
@@ -374,15 +377,17 @@
         continue;
       }
 
-      const phaseEl = getRevealPhaseContainer();
-      if (!phaseEl) {
-        return true;
+      const stageEl = getRevealStageContainer();
+      if (!stageEl) {
+        return advanced;
       }
 
-      const phase = phaseEl.getAttribute('data-phase');
+      const phase = stageEl.getAttribute('data-phase');
+      const isAnimating = phase === 'turn' || phase === 'settle' || phase === 'exit';
       const advBtn = getAdvanceButton();
-      if (phase === 'landed' && advBtn && !advBtn.disabled) {
+      if (!isAnimating && advBtn && !advBtn.disabled) {
         advBtn.click();
+        advanced++;
         state.stats.cardsAdvanced++;
         stallCount = 0;
         await sleep(60);
@@ -391,12 +396,13 @@
         await sleep(80);
       }
     }
-    return false;
+    return advanced;
   }
 
   async function openAllPacks({ includeChests = true } = {}) {
     await ensureTab('home');
     let openedThisRun = 0;
+    let advancedThisRun = 0;
 
     while (!state.stopRequested) {
       if (document.hidden) {
@@ -410,10 +416,10 @@
         continue;
       }
 
-      // If a pack is already tearing or mid-reveal, finish it first
+      // If a pack is already tearing or mid-reveal (including phase === null after manual stop/reload), finish it first
       if (isPackTearing() || isRevealStageActive()) {
-        setStatus('正在翻开当前卡包中的卡牌...');
-        await finishCurrentReveal();
+        setStatus('正在翻开/收下当前展示的卡牌...');
+        advancedThisRun += await finishCurrentReveal();
         await sleep(100);
         continue;
       }
@@ -465,12 +471,18 @@
 
       // Wait for tear animation and reveal stage to mount, then advance all cards
       await sleep(120);
-      await finishCurrentReveal();
+      advancedThisRun += await finishCurrentReveal();
       await sleep(80);
     }
 
     dismissLevelUpDialog();
-    setStatus(openedThisRun > 0 ? `所有卡包已开完 (本次 ${openedThisRun} 包)` : '当前没有可开启的卡包');
+    if (openedThisRun > 0) {
+      setStatus(`所有卡包已开完 (本次 ${openedThisRun} 包)`);
+    } else if (advancedThisRun > 0) {
+      setStatus(`已收下当前展示卡牌 (推进 ${advancedThisRun} 张)`);
+    } else {
+      setStatus('当前没有可开启的卡包');
+    }
     return openedThisRun;
   }
 

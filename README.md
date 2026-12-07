@@ -33,8 +33,8 @@ __100bvHelper.destroy();                            // 停止并移除悬浮面�
 
 ## 提速技巧与注意事项
 
-- **大幅提速开包动画**：在操作系统设置或 Chrome DevTools（`Ctrl+Shift+P` → 搜索 `Emulate CSS prefers-reduced-motion: reduce`）中开启「减少动态效果」，撕包动画将缩短至 `80ms`，翻牌等待降至 `0ms`。
-- **保持标签页前台可见**：游戏前端在 `document.hidden === true` 时会暂停开包计时器，挂机时请保持该标签页处于可见状态（可单独拖出一个小窗口置于屏幕角落）。
+- **支持真正的切后台挂机**：已解除后台暂停限制，并内置 Blob Web Worker 计时器规避 Chrome/Edge 后台标签页的深度定时器节流；领市场包、开宝箱与批量十连均可直接在后台标签页运行（仅当页面停留在未完成的单包动画阶段时才需切回前台）。
+- **大幅提速开包动画**：在操作系统设置或 Chrome DevTools（`Ctrl+Shift+P` → 搜索 `Emulate CSS prefers-reduced-motion: reduce`）中开启「减少动态效果」，可进一步跳过前端过场动画。
 - **安全性说明**：本脚本仅通过模拟正常 DOM 点击操作运行，不直接改写 `localStorage` 存档，避免触发游戏 Zod 校验失败导致的存档重置风险。
 
 ## 真实主播礼物码数据表

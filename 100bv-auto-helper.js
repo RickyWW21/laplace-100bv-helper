@@ -6,7 +6,72 @@
     window[GLOBAL_KEY].destroy();
   }
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // --- Background-Resilient Timer (Web Worker avoids Chrome/Edge background tab throttling) ---
+
+  let timerWorker = null;
+  let timerWorkerUrl = null;
+  let timerSeq = 0;
+  const timerResolvers = new Map();
+
+  function initTimerWorker() {
+    if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+      return;
+    }
+    try {
+      const src = 'self.onmessage=function(e){setTimeout(function(){self.postMessage(e.data.id);},e.data.ms);};';
+      timerWorkerUrl = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+      timerWorker = new Worker(timerWorkerUrl);
+      timerWorker.onmessage = (e) => {
+        const resolve = timerResolvers.get(e.data);
+        if (resolve) {
+          timerResolvers.delete(e.data);
+          resolve();
+        }
+      };
+      timerWorker.onerror = () => {
+        cleanupTimerWorker();
+      };
+    } catch {
+      cleanupTimerWorker();
+    }
+  }
+
+  function cleanupTimerWorker() {
+    if (timerWorker) {
+      try {
+        timerWorker.terminate();
+      } catch {}
+      timerWorker = null;
+    }
+    if (timerWorkerUrl) {
+      try {
+        URL.revokeObjectURL(timerWorkerUrl);
+      } catch {}
+      timerWorkerUrl = null;
+    }
+    for (const resolve of timerResolvers.values()) {
+      resolve();
+    }
+    timerResolvers.clear();
+  }
+
+  initTimerWorker();
+
+  const sleep = (ms) => {
+    if (timerWorker) {
+      return new Promise((resolve) => {
+        const id = ++timerSeq;
+        timerResolvers.set(id, resolve);
+        try {
+          timerWorker.postMessage({ id, ms });
+        } catch {
+          timerResolvers.delete(id);
+          setTimeout(resolve, ms);
+        }
+      });
+    }
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  };
 
   // --- Gift Code Generator & Decoder (V1 format) ---
 
@@ -405,6 +470,11 @@
       }
 
       if (isPackTearing()) {
+        if (document.hidden) {
+          setStatus('单包撕包动画在后台暂停，切回前台后将自动继续...');
+          await sleep(400);
+          continue;
+        }
         stallCount = 0;
         await sleep(60);
         continue;
@@ -425,6 +495,11 @@
         stallCount = 0;
         await sleep(60);
       } else {
+        if (isAnimating && document.hidden) {
+          setStatus('单包翻牌动画在后台暂停，切回前台后将自动继续...');
+          await sleep(400);
+          continue;
+        }
         stallCount++;
         await sleep(80);
       }
@@ -438,13 +513,7 @@
     let advancedThisRun = 0;
 
     while (!state.stopRequested) {
-      if (document.hidden) {
-        setStatus('标签页在后台，等待切回前台以继续开包...');
-        await sleep(500);
-        continue;
-      }
-
-      // 1. Handle an open Summary Board dialog (from multi-open)
+      // 1. Handle an open Summary Board dialog (works in background too!)
       if (getSummaryBoardDialog()) {
         setStatus('正在跳过十连展示动画并收下...');
         const res = await finishSummaryBoard({ continueNext: false });
@@ -467,7 +536,7 @@
         continue;
       }
 
-      // 4. Open any ready chests so their packs get opened too
+      // 4. Open any ready chests so their packs get opened too (skips flying animation automatically in background!)
       if (includeChests) {
         const chestBtn = getChestButton();
         if (isChestBusy(chestBtn) || isChestReady(chestBtn)) {
@@ -476,7 +545,7 @@
         }
       }
 
-      // 5. Fast path: use the new Instant Multi-Open button (opens up to 10 packs across all types at once)
+      // 5. Fast path: use the Instant Multi-Open button (works cleanly in background tabs!)
       const multiBtn = getMultiOpenButton();
       if (multiBtn && !multiBtn.disabled) {
         const countMatch = (multiBtn.innerText || '').match(/\d+/);
@@ -491,7 +560,7 @@
         continue;
       }
 
-      // 6. Fallback single-pack path (in case multi-open button is unavailable)
+      // 6. Fallback single-pack path (only needed if multi-open button is unavailable)
       let packetBtn = getClosedPackButton();
       if (!packetBtn) {
         const trayPacks = getOwnedPackButtons().filter((b) => !b.disabled);
@@ -515,6 +584,12 @@
 
       if (!packetBtn || packetBtn.disabled || packetBtn.getAttribute('aria-busy') === 'true') {
         await sleep(100);
+        continue;
+      }
+
+      if (document.hidden) {
+        setStatus('兜底单包动画需前台可见，等待切回前台...');
+        await sleep(500);
         continue;
       }
 
@@ -567,22 +642,16 @@
     let lastMarketCheckAt = 0;
 
     while (!state.stopRequested) {
-      if (document.hidden) {
-        setStatus('挂机中（标签页在后台，请保持可见以确保开包计时运行）');
-        await sleep(1000);
-        continue;
-      }
-
       const now = Date.now();
       const badge = getMarketBadgeCount();
-      // Check market if badge > 0 or every 20 seconds (catches 5-min / 15-min refreshes reliably)
+      // Check market if badge > 0 or every 20 seconds (catches 5-min / 15-min refreshes reliably even in background)
       if (badge > 0 || now - lastMarketCheckAt >= 20000) {
         await claimMarketOnce();
         lastMarketCheckAt = Date.now();
         if (state.stopRequested) break;
       }
 
-      // Open all chests and all packs on Home
+      // Open all chests and all packs on Home (supports background tab via multi-open + instant chest open)
       await ensureTab('home');
       await openAllChests();
       if (state.stopRequested) break;
@@ -658,7 +727,7 @@
         </div>
       </div>
       <div style="margin-top:8px;color:#9ca3af;font-size:10px;">
-        提示：在系统或 DevTools 开启「减少动态效果 (prefers-reduced-motion)」可大幅加速开包与宝箱动画。
+        提示：已支持切后台挂机（自动领包/开宝箱/批量十连，内置 Worker 计时器防节流）；开启「减少动态效果」可进一步提速。
       </div>
     `;
 
@@ -768,6 +837,7 @@
     decodeGiftCode,
     destroy() {
       state.stopRequested = true;
+      cleanupTimerWorker();
       const panel = document.getElementById(PANEL_ID);
       if (panel) panel.remove();
       delete window[GLOBAL_KEY];

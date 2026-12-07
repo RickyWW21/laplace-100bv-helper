@@ -169,19 +169,33 @@
     }
   }
 
-  function dismissLevelUpDialog() {
-    // New level-up dialog is a Radix/Shadcn [role="dialog"] containing a 9-tier odds <table>
+  function getSummaryBoardDialog() {
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+    return dialogs.find((dlg) => dlg.querySelector('ol.group\\/board, [data-board-slot]')) || null;
+  }
+
+  function dismissBlockingDialogs() {
+    // 1. Level-Up dialog: [role="dialog"] with <table> and a single confirm button
+    // 2. Real-Card Tier Change dialog: [role="dialog"] with <ul> and a single confirm button
+    // Never touch the Summary Board dialog (ol.group/board) or user-opened modals with multiple buttons.
     const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
     for (const dlg of dialogs) {
-      if (dlg.querySelector('table')) {
-        const btn = dlg.querySelector('button:not(:disabled)');
-        if (btn) {
-          btn.click();
+      if (dlg.querySelector('ol.group\\/board, [data-board-slot]')) continue;
+      if (dlg.querySelector('table') || dlg.querySelector('ul')) {
+        const buttons = Array.from(dlg.querySelectorAll('button'));
+        if (buttons.length === 1 && !buttons[0].disabled) {
+          buttons[0].click();
           return true;
         }
       }
     }
     return false;
+  }
+
+  function getMultiOpenButton() {
+    const btn = document.querySelector('aside footer > div:last-child > button:first-child');
+    if (!btn) return null;
+    return btn;
   }
 
   function getChestButton() {
@@ -269,42 +283,18 @@
 
     let claimedThisPass = 0;
 
-    // 1. 6 shelf offers
-    const offerButtons = Array.from(
-      document.querySelectorAll(
-        'article[data-shelf][data-taken="false"] button:not(:disabled)'
-      )
-    );
-    for (const btn of offerButtons) {
-      if (state.stopRequested) break;
-      if (!btn.disabled) {
-        btn.click();
-        claimedThisPass++;
-        state.stats.marketClaimed++;
-        setStatus(`已领取货架卡包 (${claimedThisPass})...`);
-        await sleep(120);
-      }
-    }
-
-    // 2. Bottom special buttons (5 basic packs + Lv10x Gold Real VTuber pack)
-    const specialButtons = Array.from(
-      document.querySelectorAll('main section div.grid.gap-2 > button, section > div.grid.gap-2 > button')
-    );
-    const seen = new Set();
-    for (const btn of specialButtons) {
-      if (seen.has(btn)) continue;
-      seen.add(btn);
-      if (state.stopRequested) break;
-      // Multiple Lv10 gold real packs might be claimable sequentially if player leveled up 20+ levels
-      let guard = 0;
-      while (!state.stopRequested && !btn.disabled && guard < 20) {
-        btn.click();
-        claimedThisPass++;
-        state.stats.marketClaimed++;
-        guard++;
-        setStatus(`已领取特殊卡包 (${claimedThisPass})...`);
-        await sleep(150);
-      }
+    // All 8 Market items (6 shelf offers + 5-basic + Lv10x gold real) are now article[data-shelf] cards.
+    // Loop until no enabled claim button remains (handles stacked Lv10x gold real claims cleanly).
+    let guard = 0;
+    while (!state.stopRequested && guard < 40) {
+      const claimBtn = document.querySelector('main section article[data-shelf] button:not(:disabled)');
+      if (!claimBtn) break;
+      claimBtn.click();
+      claimedThisPass++;
+      state.stats.marketClaimed++;
+      guard++;
+      setStatus(`正在领取市场卡包 (${claimedThisPass})...`);
+      await sleep(140);
     }
 
     setStatus(claimedThisPass > 0 ? `市场领取完成，本次 +${claimedThisPass} 次` : '市场暂无可领卡包');
@@ -323,15 +313,15 @@
 
   async function openAllChests() {
     await ensureTab('home');
-    dismissLevelUpDialog();
+    dismissBlockingDialogs();
     await sleep(150);
 
     let totalOpened = 0;
     let idleChecks = 0;
 
-    // New chest button opens ALL available chests in a single click and runs a busy animation queue
+    // Chest button opens ALL available chests in a single click and runs a busy animation queue
     while (!state.stopRequested && idleChecks < 3) {
-      dismissLevelUpDialog();
+      dismissBlockingDialogs();
       const btn = getChestButton();
       if (isChestBusy(btn)) {
         setStatus('等待宝箱飞入动画完成...');
@@ -357,16 +347,59 @@
       }
     }
 
-    dismissLevelUpDialog();
+    dismissBlockingDialogs();
     setStatus(totalOpened > 0 ? `宝箱已全部开启 (本次 ${totalOpened} 个)` : '当前没有可开启的宝箱');
     return totalOpened;
+  }
+
+  async function finishSummaryBoard({ continueNext = false } = {}) {
+    let stall = 0;
+    while (!state.stopRequested && stall < 120) {
+      const dlg = getSummaryBoardDialog();
+      if (!dlg) return 'closed';
+
+      const board = dlg.querySelector('ol.group\\/board');
+      const isReady = board ? board.getAttribute('data-ready') === 'true' : true;
+
+      if (!isReady) {
+        // Clicking inside the board dialog while data-ready="false" immediately skips the reveal animation
+        (board || dlg).click();
+        stall++;
+        await sleep(80);
+        continue;
+      }
+
+      const footerButtons = Array.from(dlg.querySelectorAll('footer button'));
+      if (footerButtons.length === 0) {
+        stall++;
+        await sleep(80);
+        continue;
+      }
+
+      if (continueNext && footerButtons.length >= 2 && !footerButtons[footerButtons.length - 1].disabled) {
+        footerButtons[footerButtons.length - 1].click();
+        await sleep(120);
+        return 'continued';
+      }
+
+      const collectBtn = footerButtons[0];
+      if (collectBtn && !collectBtn.disabled) {
+        collectBtn.click();
+        await sleep(140);
+        return 'collected';
+      }
+
+      stall++;
+      await sleep(80);
+    }
+    return 'timeout';
   }
 
   async function finishCurrentReveal() {
     let stallCount = 0;
     let advanced = 0;
     while (!state.stopRequested && stallCount < 250) {
-      if (dismissLevelUpDialog()) {
+      if (dismissBlockingDialogs()) {
         await sleep(120);
         continue;
       }
@@ -411,12 +444,22 @@
         continue;
       }
 
-      if (dismissLevelUpDialog()) {
+      // 1. Handle an open Summary Board dialog (from multi-open)
+      if (getSummaryBoardDialog()) {
+        setStatus('正在跳过十连展示动画并收下...');
+        const res = await finishSummaryBoard({ continueNext: false });
+        if (res === 'collected' || res === 'continued') advancedThisRun++;
+        await sleep(100);
+        continue;
+      }
+
+      // 2. Dismiss Level-Up or Real-Card Tier Change dialogs
+      if (dismissBlockingDialogs()) {
         await sleep(150);
         continue;
       }
 
-      // If a pack is already tearing or mid-reveal (including phase === null after manual stop/reload), finish it first
+      // 3. If a single pack is already tearing or mid-reveal (including phase === null), finish it first
       if (isPackTearing() || isRevealStageActive()) {
         setStatus('正在翻开/收下当前展示的卡牌...');
         advancedThisRun += await finishCurrentReveal();
@@ -424,7 +467,7 @@
         continue;
       }
 
-      // Optionally open any newly earned chests first so their packs get opened too
+      // 4. Open any ready chests so their packs get opened too
       if (includeChests) {
         const chestBtn = getChestButton();
         if (isChestBusy(chestBtn) || isChestReady(chestBtn)) {
@@ -433,17 +476,30 @@
         }
       }
 
-      // Check closed pack button directly
-      let packetBtn = getClosedPackButton();
+      // 5. Fast path: use the new Instant Multi-Open button (opens up to 10 packs across all types at once)
+      const multiBtn = getMultiOpenButton();
+      if (multiBtn && !multiBtn.disabled) {
+        const countMatch = (multiBtn.innerText || '').match(/\d+/);
+        const batchCount = countMatch ? Math.max(1, parseInt(countMatch[0], 10)) : 1;
+        setStatus(`正在批量极速开包 (${(multiBtn.innerText || '').trim()})...`);
+        multiBtn.click();
+        openedThisRun += batchCount;
+        state.stats.packsOpened += batchCount;
+        await sleep(120);
+        await finishSummaryBoard({ continueNext: false });
+        await sleep(100);
+        continue;
+      }
 
-      // If none on stage, try selecting an owned pack from the tray
+      // 6. Fallback single-pack path (in case multi-open button is unavailable)
+      let packetBtn = getClosedPackButton();
       if (!packetBtn) {
         const trayPacks = getOwnedPackButtons().filter((b) => !b.disabled);
         if (trayPacks.length === 0) {
           // Wait briefly once for any pending EXP/level-up chest animation
           if (includeChests) {
             await sleep(350);
-            dismissLevelUpDialog();
+            dismissBlockingDialogs();
             const chestBtn = getChestButton();
             if (isChestBusy(chestBtn) || isChestReady(chestBtn)) {
               await openAllChests();
@@ -469,17 +525,16 @@
       openedThisRun++;
       state.stats.packsOpened++;
 
-      // Wait for tear animation and reveal stage to mount, then advance all cards
       await sleep(120);
       advancedThisRun += await finishCurrentReveal();
       await sleep(80);
     }
 
-    dismissLevelUpDialog();
+    dismissBlockingDialogs();
     if (openedThisRun > 0) {
-      setStatus(`所有卡包已开完 (本次 ${openedThisRun} 包)`);
+      setStatus(`所有卡包已开完 (本次约 ${openedThisRun} 包)`);
     } else if (advancedThisRun > 0) {
-      setStatus(`已收下当前展示卡牌 (推进 ${advancedThisRun} 张)`);
+      setStatus(`已收下当前展示卡牌 (推进 ${advancedThisRun} 次)`);
     } else {
       setStatus('当前没有可开启的卡包');
     }
@@ -537,7 +592,7 @@
 
       // Wait before next check (or wake up early if market badge or chest appears)
       for (let i = 0; i < 10 && !state.stopRequested; i++) {
-        dismissLevelUpDialog();
+        dismissBlockingDialogs();
         if (getMarketBadgeCount() > 0) break;
         const chestBtn = getChestButton();
         if (isChestReady(chestBtn)) break;

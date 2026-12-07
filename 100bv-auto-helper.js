@@ -352,14 +352,16 @@
     // Loop until no enabled claim button remains (handles stacked Lv10x gold real claims cleanly).
     let guard = 0;
     while (!state.stopRequested && guard < 40) {
-      const claimBtn = document.querySelector('main section article[data-shelf] button:not(:disabled)');
+      const claimBtn = Array.from(
+        document.querySelectorAll('article[data-shelf] button:not(:disabled)')
+      ).find((btn) => btn.getAttribute('aria-disabled') !== 'true');
       if (!claimBtn) break;
       claimBtn.click();
       claimedThisPass++;
       state.stats.marketClaimed++;
       guard++;
       setStatus(`正在领取市场卡包 (${claimedThisPass})...`);
-      await sleep(140);
+      await sleep(160);
     }
 
     setStatus(claimedThisPass > 0 ? `市场领取完成，本次 +${claimedThisPass} 次` : '市场暂无可领卡包');

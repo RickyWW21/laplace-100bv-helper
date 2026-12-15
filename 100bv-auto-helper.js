@@ -174,18 +174,364 @@
     ta.remove();
   }
 
+  const SAVE_STORAGE_KEY = 'laplace:100bv:v1';
+  const PREFS_STORAGE_KEY = 'laplace:100bv:helper:prefs';
+  const ROSTER_API_URL = 'https://workers.vrp.moe/laplace/vtuber-roster';
+  const GIFT_DAILY_LIMIT = 3;
+  const GIFT_MIN_LEVEL = 3;
+  const TIER_ORDER = ['SEC', 'SSP', 'SP', 'UR', 'SSR', 'SR', 'R', 'UC', 'N'];
+  const TIER_RANK = Object.fromEntries(TIER_ORDER.map((t, i) => [t, i]));
+  const SEC_CARDS = [
+    { uid: 3493260125276695, name: 'ハイルラプラス', followers: 4674, guards: 0, fanClub: 0, tier: 'SEC' },
+  ];
+  const SEC_UID_SET = new Set(SEC_CARDS.map((c) => String(c.uid)));
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return {};
+  }
+
+  function savePrefs(partial) {
+    try {
+      const next = { ...loadPrefs(), ...partial };
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
+  const initialPrefs = loadPrefs();
+
   const state = {
     running: false,
-    mode: 'idle', // 'idle' | 'auto' | 'packs' | 'chests' | 'market'
+    mode: 'idle', // 'idle' | 'auto' | 'packs' | 'chests' | 'market' | 'dex'
     stopRequested: false,
+    autoCompleteDex: !!initialPrefs.autoCompleteDex,
+    rosterCache: null,
+    rosterFetchedAt: 0,
     stats: {
       marketClaimed: 0,
       chestsOpened: 0,
       packsOpened: 0,
       cardsAdvanced: 0,
+      giftsRedeemed: 0,
     },
     lastStatus: '就绪',
   };
+
+  // --- Read-Only Save & Roster Helpers (for Collection Completion) ---
+
+  function getLocalDayIndex(ts = Date.now()) {
+    const d = new Date(ts);
+    return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+  }
+
+  function readGameSave() {
+    try {
+      const raw = localStorage.getItem(SAVE_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  function getGiftQuotaInfo() {
+    const save = readGameSave();
+    if (!save) {
+      return { level: 1, today: getLocalDayIndex(), used: 0, remaining: 0, ownedUids: new Set() };
+    }
+    const today = getLocalDayIndex();
+    const used = save.giftDay === today ? Number(save.giftCount || 0) : 0;
+    const remaining = Math.max(0, GIFT_DAILY_LIMIT - used);
+    const ownedUids = new Set();
+    const collect = (cards) => {
+      if (!Array.isArray(cards)) return;
+      for (const c of cards) {
+        if (c && c.kind === 'real' && c.uid != null) {
+          ownedUids.add(String(c.uid));
+        }
+      }
+    };
+    collect(save.collection);
+    if (save.pending && Array.isArray(save.pending.cards)) {
+      collect(save.pending.cards);
+    }
+    if (save.parked && typeof save.parked === 'object') {
+      for (const p of Object.values(save.parked)) {
+        if (p && Array.isArray(p.cards)) collect(p.cards);
+      }
+    }
+    return {
+      level: Number(save.level || 1),
+      today,
+      used,
+      remaining,
+      ownedUids,
+    };
+  }
+
+  function calcRealTier(uidStr, power) {
+    if (SEC_UID_SET.has(uidStr)) return 'SEC';
+    if (power >= 2_000_000) return 'SSP';
+    if (power >= 1_000_000) return 'SP';
+    if (power >= 500_000) return 'UR';
+    if (power >= 100_000) return 'SSR';
+    if (power >= 10_000) return 'SR';
+    if (power >= 1_000) return 'R';
+    if (power >= 100) return 'UC';
+    return 'N';
+  }
+
+  async function loadSortedRoster(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && state.rosterCache && now - state.rosterFetchedAt < 30 * 60 * 1000) {
+      return state.rosterCache;
+    }
+    setStatus('正在拉取最新真实主播名册...');
+    const resp = await fetch(ROSTER_API_URL, { credentials: 'omit' });
+    if (!resp.ok) {
+      throw new Error(`拉取名册失败: HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    const rows = Array.isArray(data?.rows) ? data.rows : [];
+    const byUid = new Map();
+
+    for (const row of rows) {
+      const uid = row[0];
+      const uidStr = String(uid);
+      const name = row[1] || uidStr;
+      const followers = Number(row[3] || 0);
+      const guards = Number(row[4] || 0);
+      const fanClub = Number(row[8] || 0);
+      const power = followers + 1000 * guards + 100 * fanClub;
+      const tier = calcRealTier(uidStr, power);
+      byUid.set(uidStr, { uid: uidStr, name, power, tier });
+    }
+
+    for (const sec of SEC_CARDS) {
+      const uidStr = String(sec.uid);
+      const existing = byUid.get(uidStr);
+      if (existing) {
+        existing.tier = 'SEC';
+      } else {
+        const power = sec.followers + 1000 * sec.guards + 100 * sec.fanClub;
+        byUid.set(uidStr, { uid: uidStr, name: sec.name, power, tier: 'SEC' });
+      }
+    }
+
+    const sorted = Array.from(byUid.values()).sort((a, b) => {
+      const rankDiff = (TIER_RANK[a.tier] ?? 99) - (TIER_RANK[b.tier] ?? 99);
+      if (rankDiff !== 0) return rankDiff;
+      return b.power - a.power;
+    });
+
+    state.rosterCache = sorted;
+    state.rosterFetchedAt = now;
+    return sorted;
+  }
+
+  function setReactInputValue(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (setter) {
+      setter.call(input, value);
+    } else {
+      input.value = value;
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function getGiftOpenerButton() {
+    const icon = document.querySelector('aside footer svg.tabler-icon-gift');
+    if (icon) return icon.closest('button');
+    const buttons = Array.from(document.querySelectorAll('aside footer button, main button'));
+    return (
+      buttons.find((b) => /兑换礼物码|Redeem Gift Code/i.test((b.innerText || '').trim())) || null
+    );
+  }
+
+  function closeGiftModalIfOpen() {
+    const input = document.getElementById('vt-gift');
+    if (!input) return false;
+    const dlg = input.closest('[role="dialog"]');
+    if (!dlg) return false;
+    const xIcon = dlg.querySelector('svg.tabler-icon-x');
+    const closeBtn = xIcon ? xIcon.closest('button') : null;
+    if (closeBtn && !closeBtn.disabled) {
+      closeBtn.click();
+      return true;
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return true;
+  }
+
+  async function dismissGiftRedeemOverlays() {
+    // After redeeming a real card with tier >= R, the game opens:
+    // 1) Reveal Ceremony overlay ([role="dialog"] containing div[data-vt-shake])
+    // 2) Card Inspect Dialog underneath ([role="dialog"] with close X button, without #vt-gift)
+    // Plus a possible Level-Up dialog.
+    for (let i = 0; i < 30 && !state.stopRequested; i++) {
+      let acted = false;
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+
+      // 1. Reveal ceremony dialog (topmost)
+      const revealDlg = dialogs.find((d) => d.querySelector('div[data-vt-shake]'));
+      if (revealDlg) {
+        revealDlg.click();
+        revealDlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        acted = true;
+        await sleep(180);
+        continue;
+      }
+
+      // 2. Card inspect dialog (has X button, not the gift modal and not summary board)
+      const inspectDlg = dialogs.find(
+        (d) =>
+          !d.querySelector('#vt-gift') &&
+          !d.querySelector('ol.group\\/board, [data-board-slot]') &&
+          d.querySelector('svg.tabler-icon-x')
+      );
+      if (inspectDlg) {
+        const xBtn = inspectDlg.querySelector('svg.tabler-icon-x')?.closest('button');
+        if (xBtn && !xBtn.disabled) {
+          xBtn.click();
+          acted = true;
+          await sleep(150);
+          continue;
+        }
+      }
+
+      // 3. Level-up / tier-change dialogs
+      if (dismissBlockingDialogs()) {
+        acted = true;
+        await sleep(150);
+        continue;
+      }
+
+      if (!acted) break;
+    }
+  }
+
+  async function redeemMissingCollectionOnce() {
+    const initialQuota = getGiftQuotaInfo();
+    if (initialQuota.level < GIFT_MIN_LEVEL) {
+      setStatus(`图鉴补全需要等级 ≥ ${GIFT_MIN_LEVEL}（当前 ${initialQuota.level} 级）`);
+      return 0;
+    }
+    if (initialQuota.remaining <= 0) {
+      setStatus(`今日礼物码额度已用完 (${initialQuota.used}/${GIFT_DAILY_LIMIT})`);
+      return 0;
+    }
+
+    const roster = await loadSortedRoster();
+    await ensureTab('home');
+    dismissBlockingDialogs();
+    await sleep(120);
+
+    let redeemedThisRun = 0;
+    const skippedUids = new Set();
+
+    while (!state.stopRequested) {
+      const quota = getGiftQuotaInfo();
+      if (quota.remaining <= 0) break;
+
+      const target = roster.find((c) => !quota.ownedUids.has(c.uid) && !skippedUids.has(c.uid));
+      if (!target) {
+        setStatus('真实主播图鉴已全部集齐！');
+        break;
+      }
+
+      const code = generateGiftCode(target.uid);
+      setStatus(`图鉴补全: 兑换 [${target.tier}] ${target.name} (${quota.used + 1}/${GIFT_DAILY_LIMIT})...`);
+
+      // Ensure gift modal is open
+      let input = document.getElementById('vt-gift');
+      if (!input) {
+        await dismissGiftRedeemOverlays();
+        const opener = getGiftOpenerButton();
+        if (!opener) {
+          setStatus('未找到「兑换礼物码」按钮（请确认在主页且等级 ≥ 3）');
+          break;
+        }
+        opener.click();
+        for (let i = 0; i < 20; i++) {
+          await sleep(50);
+          input = document.getElementById('vt-gift');
+          if (input) break;
+        }
+      }
+
+      if (!input) {
+        setStatus('无法打开礼物码兑换弹窗');
+        break;
+      }
+
+      const dlg = input.closest('[role="dialog"]');
+      const form = input.closest('form') || dlg;
+      setReactInputValue(input, code);
+      await sleep(80);
+
+      const submitBtn =
+        form?.querySelector('button[type="submit"]:not(:disabled)') ||
+        Array.from(form?.querySelectorAll('button') || []).find(
+          (b) => !b.disabled && !b.querySelector('svg.tabler-icon-x')
+        );
+
+      if (!submitBtn) {
+        skippedUids.add(target.uid);
+        await sleep(100);
+        continue;
+      }
+
+      const prevUsed = quota.used;
+      submitBtn.click();
+
+      // Wait for save state to reflect redemption (up to ~1.5s)
+      let succeeded = false;
+      let hitLimit = false;
+      for (let i = 0; i < 15; i++) {
+        await sleep(100);
+        const after = getGiftQuotaInfo();
+        if (after.ownedUids.has(target.uid) || after.used > prevUsed) {
+          succeeded = true;
+          break;
+        }
+        if (after.remaining <= 0) {
+          hitLimit = true;
+          break;
+        }
+      }
+
+      if (succeeded) {
+        redeemedThisRun++;
+        state.stats.giftsRedeemed++;
+        setStatus(`已补全 [${target.tier}] ${target.name}！`);
+        await sleep(220);
+        await dismissGiftRedeemOverlays();
+        await sleep(120);
+      } else if (hitLimit) {
+        break;
+      } else {
+        // Card unavailable in roster or already owned — skip and try next highest rarity
+        skippedUids.add(target.uid);
+        await sleep(120);
+      }
+    }
+
+    closeGiftModalIfOpen();
+    await sleep(80);
+    await dismissGiftRedeemOverlays();
+
+    const finalQuota = getGiftQuotaInfo();
+    if (redeemedThisRun > 0) {
+      setStatus(`图鉴补全完成，本次兑换 ${redeemedThisRun} 张 (今日 ${finalQuota.used}/${GIFT_DAILY_LIMIT})`);
+    } else if (finalQuota.remaining <= 0) {
+      setStatus(`今日礼物码额度已用完 (${finalQuota.used}/${GIFT_DAILY_LIMIT})`);
+    }
+    return redeemedThisRun;
+  }
 
   // --- DOM Helpers (adapted to Tailwind + data-* UI, ZH & EN compatible) ---
 
@@ -655,18 +1001,32 @@
 
       // Open all chests and all packs on Home (supports background tab via multi-open + instant chest open)
       await ensureTab('home');
+
+      // If collection auto-completion is enabled and daily gift quota is available, redeem highest-rarity missing cards first
+      if (state.autoCompleteDex) {
+        const quota = getGiftQuotaInfo();
+        if (quota.level >= GIFT_MIN_LEVEL && quota.remaining > 0) {
+          await redeemMissingCollectionOnce();
+          if (state.stopRequested) break;
+        }
+      }
+
       await openAllChests();
       if (state.stopRequested) break;
 
       await openAllPacks({ includeChests: true });
       if (state.stopRequested) break;
 
-      // Wait before next check (or wake up early if market badge or chest appears)
+      // Wait before next check (or wake up early if market badge, chest, or refreshed daily gift quota appears)
       for (let i = 0; i < 10 && !state.stopRequested; i++) {
         dismissBlockingDialogs();
         if (getMarketBadgeCount() > 0) break;
         const chestBtn = getChestButton();
         if (isChestReady(chestBtn)) break;
+        if (state.autoCompleteDex) {
+          const q = getGiftQuotaInfo();
+          if (q.level >= GIFT_MIN_LEVEL && q.remaining > 0) break;
+        }
         setStatus(`全自动挂机等待下一次刷新... (${10 - i}s)`);
         await sleep(1000);
       }
@@ -715,8 +1075,13 @@
         <button data-act="packs" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">一键全开卡包</button>
         <button data-act="chests" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">一键全开宝箱</button>
         <button data-act="market" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;">立即领市场包</button>
-        <button data-act="stop" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.18);color:#fecaca;cursor:pointer;">■ 停止</button>
+        <button data-act="dex" style="padding:6px 8px;border-radius:8px;border:1px solid rgba(168,85,247,0.5);background:rgba(168,85,247,0.2);color:#e9d5ff;cursor:pointer;">立即补全图鉴</button>
+        <button data-act="stop" style="grid-column:1 / -1;padding:6px 8px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.18);color:#fecaca;cursor:pointer;">■ 停止</button>
       </div>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:8px;padding:6px 8px;border-radius:8px;background:rgba(168,85,247,0.12);border:1px solid rgba(168,85,247,0.28);cursor:pointer;user-select:none;color:#e9d5ff;font-size:11px;">
+        <input data-el="dex-toggle" type="checkbox" style="margin:0;accent-color:#a855f7;cursor:pointer;" />
+        <span>挂机自动图鉴补全（每日额度刷新按稀有度高→低兑换）</span>
+      </label>
       <div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);">
         <div style="font-size:11px;color:#d1d5db;margin-bottom:5px;font-weight:600;">礼物码生成器（真实主播 UID）</div>
         <div style="display:flex;gap:5px;">
@@ -736,6 +1101,14 @@
     const uidInput = panel.querySelector('[data-el="uid-input"]');
     const codeRow = panel.querySelector('[data-el="code-row"]');
     const codeOutput = panel.querySelector('[data-el="code-output"]');
+    const dexToggle = panel.querySelector('[data-el="dex-toggle"]');
+
+    if (dexToggle) {
+      dexToggle.checked = state.autoCompleteDex;
+      dexToggle.addEventListener('change', () => {
+        api.setAutoCompleteDex(dexToggle.checked);
+      });
+    }
 
     const triggerGenerate = () => {
       try {
@@ -775,6 +1148,8 @@
         api.openChests();
       } else if (act === 'market') {
         api.claimMarket();
+      } else if (act === 'dex') {
+        api.completeCollection();
       } else if (act === 'stop') {
         api.stop();
       } else if (act === 'gen-code') {
@@ -803,7 +1178,12 @@
 
     if (statusEl) statusEl.textContent = state.lastStatus;
     if (statsEl) {
-      statsEl.textContent = `领包 ${state.stats.marketClaimed} · 宝箱 ${state.stats.chestsOpened} · 开包 ${state.stats.packsOpened}`;
+      const q = getGiftQuotaInfo();
+      statsEl.textContent = `领包 ${state.stats.marketClaimed} · 宝箱 ${state.stats.chestsOpened} · 开包 ${state.stats.packsOpened} · 额度 ${q.remaining}/${GIFT_DAILY_LIMIT}`;
+    }
+    const dexToggle = panel.querySelector('[data-el="dex-toggle"]');
+    if (dexToggle && dexToggle.checked !== state.autoCompleteDex) {
+      dexToggle.checked = state.autoCompleteDex;
     }
     if (autoBtn) {
       if (state.running && state.mode === 'auto') {
@@ -834,6 +1214,15 @@
     },
     openAllPacks() {
       return runExclusive('packs', () => openAllPacks({ includeChests: true }));
+    },
+    completeCollection() {
+      return runExclusive('dex', redeemMissingCollectionOnce);
+    },
+    setAutoCompleteDex(enabled) {
+      state.autoCompleteDex = !!enabled;
+      savePrefs({ autoCompleteDex: state.autoCompleteDex });
+      setStatus(state.autoCompleteDex ? '已开启挂机自动图鉴补全' : '已关闭挂机自动图鉴补全');
+      return state.autoCompleteDex;
     },
     generateGiftCode,
     decodeGiftCode,

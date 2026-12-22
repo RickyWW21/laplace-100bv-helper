@@ -175,6 +175,9 @@
   }
 
   const SAVE_STORAGE_KEY = 'laplace:100bv:v1';
+  const SAVE_IDB_NAME = 'LaplaceGames';
+  const SAVE_IDB_STORE = 'saves';
+  const SAVE_CHANNEL_NAME = 'laplace-game-saves';
   const PREFS_STORAGE_KEY = 'laplace:100bv:helper:prefs';
   const ROSTER_API_URL = 'https://workers.vrp.moe/laplace/vtuber-roster';
   const GIFT_DAILY_LIMIT = 3;
@@ -208,6 +211,7 @@
     mode: 'idle', // 'idle' | 'auto' | 'packs' | 'chests' | 'market' | 'dex'
     stopRequested: false,
     autoCompleteDex: !!initialPrefs.autoCompleteDex,
+    cachedSave: null,
     rosterCache: null,
     rosterFetchedAt: 0,
     stats: {
@@ -220,14 +224,14 @@
     lastStatus: '就绪',
   };
 
-  // --- Read-Only Save & Roster Helpers (for Collection Completion) ---
+  // --- Read-Only Save & Roster Helpers (IndexedDB "LaplaceGames" + legacy localStorage fallback) ---
 
   function getLocalDayIndex(ts = Date.now()) {
     const d = new Date(ts);
     return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
   }
 
-  function readGameSave() {
+  function readLegacyLocalSave() {
     try {
       const raw = localStorage.getItem(SAVE_STORAGE_KEY);
       if (!raw) return null;
@@ -237,8 +241,97 @@
     }
   }
 
-  function getGiftQuotaInfo() {
-    const save = readGameSave();
+  function readGameSaveFromIDB() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      try {
+        const req = indexedDB.open(SAVE_IDB_NAME);
+        req.onerror = () => done(null);
+        req.onblocked = () => done(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          try {
+            if (!db.objectStoreNames.contains(SAVE_IDB_STORE)) {
+              db.close();
+              done(null);
+              return;
+            }
+            const tx = db.transaction(SAVE_IDB_STORE, 'readonly');
+            const getReq = tx.objectStore(SAVE_IDB_STORE).get(SAVE_STORAGE_KEY);
+            getReq.onerror = () => {
+              db.close();
+              done(null);
+            };
+            getReq.onsuccess = () => {
+              const raw = getReq.result;
+              db.close();
+              if (typeof raw === 'string') {
+                try {
+                  done(JSON.parse(raw));
+                  return;
+                } catch {}
+              } else if (raw && typeof raw === 'object') {
+                done(raw);
+                return;
+              }
+              done(null);
+            };
+          } catch {
+            try {
+              db.close();
+            } catch {}
+            done(null);
+          }
+        };
+      } catch {
+        done(null);
+      }
+    });
+  }
+
+  async function refreshGameSave() {
+    const idbSave = await readGameSaveFromIDB();
+    const save = idbSave || readLegacyLocalSave();
+    if (save) {
+      state.cachedSave = save;
+      renderUI();
+    }
+    return state.cachedSave;
+  }
+
+  let saveChannel = null;
+  function initSaveChannel() {
+    if (typeof BroadcastChannel === 'undefined') return;
+    try {
+      saveChannel = new BroadcastChannel(SAVE_CHANNEL_NAME);
+      saveChannel.onmessage = () => {
+        refreshGameSave();
+      };
+    } catch {
+      saveChannel = null;
+    }
+  }
+  function cleanupSaveChannel() {
+    if (saveChannel) {
+      try {
+        saveChannel.close();
+      } catch {}
+      saveChannel = null;
+    }
+  }
+  initSaveChannel();
+
+  function parseGiftQuotaFromSave(save) {
     if (!save) {
       return { level: 1, today: getLocalDayIndex(), used: 0, remaining: 0, ownedUids: new Set() };
     }
@@ -270,6 +363,15 @@
       remaining,
       ownedUids,
     };
+  }
+
+  function getGiftQuotaInfo() {
+    return parseGiftQuotaFromSave(state.cachedSave || readLegacyLocalSave());
+  }
+
+  async function getFreshGiftQuotaInfo() {
+    const save = await refreshGameSave();
+    return parseGiftQuotaFromSave(save);
   }
 
   function calcRealTier(uidStr, power) {
@@ -415,7 +517,7 @@
   }
 
   async function redeemMissingCollectionOnce() {
-    const initialQuota = getGiftQuotaInfo();
+    const initialQuota = await getFreshGiftQuotaInfo();
     if (initialQuota.level < GIFT_MIN_LEVEL) {
       setStatus(`图鉴补全需要等级 ≥ ${GIFT_MIN_LEVEL}（当前 ${initialQuota.level} 级）`);
       return 0;
@@ -434,7 +536,7 @@
     const skippedUids = new Set();
 
     while (!state.stopRequested) {
-      const quota = getGiftQuotaInfo();
+      const quota = await getFreshGiftQuotaInfo();
       if (quota.remaining <= 0) break;
 
       const target = roster.find((c) => !quota.ownedUids.has(c.uid) && !skippedUids.has(c.uid));
@@ -488,12 +590,12 @@
       const prevUsed = quota.used;
       submitBtn.click();
 
-      // Wait for save state to reflect redemption (up to ~1.5s)
+      // Wait for IndexedDB save state to reflect redemption (up to ~2s)
       let succeeded = false;
       let hitLimit = false;
-      for (let i = 0; i < 15; i++) {
-        await sleep(100);
-        const after = getGiftQuotaInfo();
+      for (let i = 0; i < 16; i++) {
+        await sleep(120);
+        const after = await getFreshGiftQuotaInfo();
         if (after.ownedUids.has(target.uid) || after.used > prevUsed) {
           succeeded = true;
           break;
@@ -524,7 +626,7 @@
     await sleep(80);
     await dismissGiftRedeemOverlays();
 
-    const finalQuota = getGiftQuotaInfo();
+    const finalQuota = await getFreshGiftQuotaInfo();
     if (redeemedThisRun > 0) {
       setStatus(`图鉴补全完成，本次兑换 ${redeemedThisRun} 张 (今日 ${finalQuota.used}/${GIFT_DAILY_LIMIT})`);
     } else if (finalQuota.remaining <= 0) {
@@ -537,6 +639,7 @@
 
   function getNavTabs() {
     const nav =
+      document.querySelector('nav[data-game-dock]') ||
       document.querySelector('nav[data-vt-dock]') ||
       document.querySelector('nav[aria-label="游戏导航"], nav[aria-label="Game Navigation"]');
     if (!nav) return [];
@@ -586,6 +689,13 @@
   }
 
   function dismissBlockingDialogs() {
+    // 0. Site-wide "Dev Log (Excerpts)" changelog overlay (not a Radix dialog)
+    const changelogDismiss = document.querySelector('button[class*="Changelog+Dismiss"]:not(:disabled)');
+    if (changelogDismiss) {
+      changelogDismiss.click();
+      return true;
+    }
+
     // 1. Level-Up dialog: [role="dialog"] with <table> and a single confirm button
     // 2. Real-Card Tier Change dialog: [role="dialog"] with <ul> and a single confirm button
     // Never touch the Summary Board dialog (ol.group/board) or user-opened modals with multiple buttons.
@@ -990,6 +1100,7 @@
     let lastMarketCheckAt = 0;
 
     while (!state.stopRequested) {
+      dismissBlockingDialogs();
       const now = Date.now();
       const badge = getMarketBadgeCount();
       // Check market if badge > 0 or every 20 seconds (catches 5-min / 15-min refreshes reliably even in background)
@@ -1004,7 +1115,7 @@
 
       // If collection auto-completion is enabled and daily gift quota is available, redeem highest-rarity missing cards first
       if (state.autoCompleteDex) {
-        const quota = getGiftQuotaInfo();
+        const quota = await getFreshGiftQuotaInfo();
         if (quota.level >= GIFT_MIN_LEVEL && quota.remaining > 0) {
           await redeemMissingCollectionOnce();
           if (state.stopRequested) break;
@@ -1024,7 +1135,7 @@
         const chestBtn = getChestButton();
         if (isChestReady(chestBtn)) break;
         if (state.autoCompleteDex) {
-          const q = getGiftQuotaInfo();
+          const q = i === 0 ? await getFreshGiftQuotaInfo() : getGiftQuotaInfo();
           if (q.level >= GIFT_MIN_LEVEL && q.remaining > 0) break;
         }
         setStatus(`全自动挂机等待下一次刷新... (${10 - i}s)`);
@@ -1229,6 +1340,7 @@
     destroy() {
       state.stopRequested = true;
       cleanupTimerWorker();
+      cleanupSaveChannel();
       const panel = document.getElementById(PANEL_ID);
       if (panel) panel.remove();
       delete window[GLOBAL_KEY];
@@ -1239,5 +1351,6 @@
   window[GLOBAL_KEY] = api;
   createUI();
   renderUI();
-  console.log('[100BV Helper] 已加载（适配新版 Tailwind/data-* UI）！可通过右下角悬浮面板或 window.__100bvHelper 操作。');
+  refreshGameSave();
+  console.log('[100BV Helper] 已加载（适配 IndexedDB LaplaceGames + data-game-dock UI）！可通过右下角悬浮面板或 window.__100bvHelper 操作。');
 })();

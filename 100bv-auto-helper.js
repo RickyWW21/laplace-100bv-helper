@@ -911,29 +911,55 @@
         continue;
       }
 
-      // Skip the optional Share button added before Close/Collect in the Dec 25 update
-      // (it carries data-lucky and/or aria-label/text matching Share / 分享).
-      const actionButtons = footerButtons.filter((btn) => {
-        if (btn.hasAttribute('data-lucky')) return false;
+      // Skip the optional Share button (`ar`) added before Close/Collect (`au`) in the Dec 25 update.
+      // It always carries data-lucky="true"|"false" and <svg class="tabler-icon-share">,
+      // and its localized label may not literally say "分享" or "Share".
+      const isShareButton = (btn) => {
+        if (btn.hasAttribute('data-lucky')) return true;
+        if (btn.querySelector('svg.tabler-icon-share, svg[class*="share"]')) return true;
         const label = (btn.getAttribute('aria-label') || '').trim();
+        const title = (btn.getAttribute('title') || '').trim();
         const text = (btn.innerText || btn.textContent || '').trim();
-        if (/分享|share/i.test(label) || /^(分享|share)$/i.test(text)) return false;
-        return true;
-      });
+        return /分享|晒卡|炫耀|share/i.test(label) || /分享|晒卡|炫耀|share/i.test(title) || /^(分享|晒卡|炫耀|share)$/i.test(text);
+      };
+
+      const isGradientButton = (btn) => {
+        const cls = typeof btn.className === 'string' ? btn.className : '';
+        return cls.includes('ffe0cc') || cls.includes('ffb6ab');
+      };
+
+      const actionButtons = footerButtons.filter((btn) => !isShareButton(btn));
       if (actionButtons.length === 0) {
+        // Fallback: top-right Close button inside the summary board dialog (`ao`)
+        const topCloseBtn = dlg.querySelector('button svg.tabler-icon-x')?.closest('button');
+        if (topCloseBtn && !topCloseBtn.disabled) {
+          topCloseBtn.click();
+          await sleep(140);
+          return 'collected';
+        }
         stall++;
         await sleep(80);
         continue;
       }
 
-      if (continueNext && actionButtons.length >= 2 && !actionButtons[actionButtons.length - 1].disabled) {
-        actionButtons[actionButtons.length - 1].click();
-        await sleep(120);
-        return 'continued';
+      if (continueNext) {
+        const againBtn =
+          actionButtons.find((btn) => isGradientButton(btn) && !btn.disabled) ||
+          (actionButtons.length >= 2 && !actionButtons[actionButtons.length - 1].disabled
+            ? actionButtons[actionButtons.length - 1]
+            : null);
+        if (againBtn) {
+          againBtn.click();
+          await sleep(120);
+          return 'continued';
+        }
       }
 
+      // Close/Collect button (`au`) is a ghost button with no SVG icon and no gradient background.
       const collectBtn =
         actionButtons.find((btn) => /^(收下|完成|关闭|确定|collect|done|close)$/i.test((btn.innerText || btn.textContent || '').trim())) ||
+        actionButtons.find((btn) => !isGradientButton(btn) && !btn.querySelector('svg')) ||
+        actionButtons.find((btn) => !isGradientButton(btn)) ||
         actionButtons[0];
       if (collectBtn && !collectBtn.disabled) {
         collectBtn.click();

@@ -755,18 +755,30 @@
   }
 
   function getClosedPackButton() {
+    // button.group/pouch was removed in the Dec 25 update; the closed pack is now the aria-labelled
+    // button inside div.group/pack-stage (e.g. aria-label="Open Basic Pack" / "打开基础包").
     return (
+      document.querySelector('div.group\\/pack-stage button[aria-label]') ||
       document.querySelector('button.group\\/pouch') ||
       document.querySelector('button[aria-label^="打开"], button[aria-label^="Open "]')
     );
   }
 
   function getRevealStageContainer() {
-    // Note: data-phase is omitted by React when phase === null (e.g., after pause/tab-switch/reload),
-    // so always detect the reveal stage via div[data-tier] inside div[data-vt-shake].
-    return (
+    // data-phase is omitted by React when phase === null (after pause/tab-switch/reload),
+    // so detect the reveal stage structurally: a container carrying data-tier / data-phase
+    // that also holds the action buttons (inspect + advance).
+    const direct =
       document.querySelector('div[data-vt-shake] > div[data-tier]') ||
-      document.querySelector('div[data-vt-shake] div[data-tier]')
+      document.querySelector('div[data-vt-shake] div[data-tier]');
+    if (direct && direct.querySelector('button')) return direct;
+    const candidates = Array.from(document.querySelectorAll('main div[data-phase], main div[data-tier]'));
+    return (
+      candidates.find((el) => {
+        if (el.closest('aside, [role="dialog"], nav')) return false;
+        const bar = el.querySelector(':scope > div:last-child');
+        return !!bar && bar.querySelectorAll('button').length >= 2;
+      }) || (direct || null)
     );
   }
 

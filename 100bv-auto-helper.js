@@ -911,13 +911,30 @@
         continue;
       }
 
-      if (continueNext && footerButtons.length >= 2 && !footerButtons[footerButtons.length - 1].disabled) {
-        footerButtons[footerButtons.length - 1].click();
+      // Skip the optional Share button added before Close/Collect in the Dec 25 update
+      // (it carries data-lucky and/or aria-label/text matching Share / 分享).
+      const actionButtons = footerButtons.filter((btn) => {
+        if (btn.hasAttribute('data-lucky')) return false;
+        const label = (btn.getAttribute('aria-label') || '').trim();
+        const text = (btn.innerText || btn.textContent || '').trim();
+        if (/分享|share/i.test(label) || /^(分享|share)$/i.test(text)) return false;
+        return true;
+      });
+      if (actionButtons.length === 0) {
+        stall++;
+        await sleep(80);
+        continue;
+      }
+
+      if (continueNext && actionButtons.length >= 2 && !actionButtons[actionButtons.length - 1].disabled) {
+        actionButtons[actionButtons.length - 1].click();
         await sleep(120);
         return 'continued';
       }
 
-      const collectBtn = footerButtons[0];
+      const collectBtn =
+        actionButtons.find((btn) => /^(收下|完成|关闭|确定|collect|done|close)$/i.test((btn.innerText || btn.textContent || '').trim())) ||
+        actionButtons[0];
       if (collectBtn && !collectBtn.disabled) {
         collectBtn.click();
         await sleep(140);
